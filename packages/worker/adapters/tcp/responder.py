@@ -55,6 +55,7 @@ from typing import Any
 
 from . import framing, iso8583
 from .chaos import ChaosEngine
+from .link_keys import ExchangedMacKey, resolve_key_exchange
 
 log = logging.getLogger(__name__)
 
@@ -76,6 +77,25 @@ def _match_condition(value: str, cond: Any) -> bool:
     return value == str(cond)
 
 
+def _is_request(mti: str) -> bool:
+    """An ISO 8583 request (0100, 0200, 0220, 0420, 0800 …), never an answer."""
+    return len(mti) == 4 and mti[2] in "02468"
+
+
+def _corrupt_mac(wire: bytes, link_mac, values: dict) -> bytes:
+    """``wire`` with the first byte of its MAC changed: a reply whose MAC
+    doesn't hold, for testing the other side refuses it."""
+    n = link_mac._field_bytes(link_mac.mac_field(values))
+    field = link_mac.mac_field(values)
+    mac = bytearray(wire[-n:])
+    if field == "64" and n == 8:
+        mac[0] ^= 0xFF
+    else:  # hex digits: change the first one to another hex digit
+        i = n - 16
+        mac[i] = ord("0") if mac[i] != ord("0") else ord("1")
+    return wire[:-n] + bytes(mac)
+
+
 def _next_mti(mti: str) -> str:
     """Request -> response MTI (0200->0210, 0800->0810, …)."""
     if len(mti) == 4 and mti[2].isdigit():
@@ -89,7 +109,12 @@ class TcpResponder:
         self.protocol = config.get("protocol", "iso8583")
         self.fields = config.get("fields") or iso8583.DEFAULT_FIELDS
         self.rules = config.get("rules", [])
-        self.default = config.get("default", {"echo": ["11", "37"], "set": {"39": "00"}})
+        # A connection record's ``default`` is its default-instance flag (a bool),
+        # never an action; only an action dict replaces the built-in default.
+        default = config.get("default")
+        self.default = (
+            default if isinstance(default, dict) else {"echo": ["11", "37"], "set": {"39": "00"}}
+        )
 
         # Dialect validation. A ``validate`` block turns the bound DE table + an
         # optional per-MTI presence matrix into an inbound conformance check::
@@ -131,9 +156,20 @@ class TcpResponder:
         #: Inbound MACs are verified in ``_decode``; a failure is a dialect
         #: violation (``_validate``) and, under ``on_failure: reject``, answered
         #: with the format-error reply whatever ``validate.mode`` says.
+        #: A link whose MAC key the other side sends in its key changes
+        #: (``mac.key_exchange``, see :mod:`.link_keys`): the key is taken in
+        #: through an HSM, and every message is signed and checked under it.
+        kx = resolve_key_exchange(config.get("mac")) if self.protocol == "iso8583" else None
+        self.link_mac = ExchangedMacKey(kx, self.fields, self.wire_encoding) if kx else None
         self.mac_spec = (
-            iso8583.mac_spec_from_config(config) if self.protocol != "header_echo" else None
+            iso8583.mac_spec_from_config(config)
+            if self.protocol not in ("header_echo", "payshield") and not kx
+            else None
         )
+        #: Answer each request as soon as its reply is ready, not in arrival
+        #: order: a host link carries many requests at once, and one slow
+        #: answer must not hold up the rest. Off keeps strict request order.
+        self.concurrent = bool(config.get("concurrent", False))
 
         # header_echo specifics
         he = config.get("header_echo", {})
@@ -200,6 +236,8 @@ class TcpResponder:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        if getattr(self, "link_mac", None) is not None:
+            await self.link_mac.close()
 
     async def serve_forever(self) -> None:
         assert self._server is not None
@@ -291,6 +329,8 @@ class TcpResponder:
             "msgs": 0,
             "last": time.time(),
         }
+        tasks: set[asyncio.Task] = set()
+        lock = asyncio.Lock()
         try:
             while True:
                 body = await self._read_frame(reader)
@@ -305,77 +345,162 @@ class TcpResponder:
                 # metric: count this request by MTI (iso) / command (header_echo)
                 mkey = parsed.get("mti") or parsed.get("command") or "?"
                 self.by_mti[mkey] = self.by_mti.get(mkey, 0) + 1
-
-                # Dialect validation (iso8583 only). In ``reject`` mode a
-                # non-conformant request is answered with a format-error reply
-                # instead of running the rules; in ``warn`` mode the violations
-                # are recorded on the message and normal resolution continues.
-                violations = self._validate(parsed)
-                if violations:
-                    self.invalid += 1
-                    parsed["validation"] = violations
-                if violations and (self.validate_mode == "reject" or parsed.get("mac_reject")):
-                    action = self._format_error_action(parsed)
-                else:
-                    action = await self._resolve_async(parsed)
-
-                # roll chaos: merge global block with this rule's override
-                merged = {**self.global_chaos, **(action.get("chaos") or {})}
-                outcome = self.chaos.plan(merged)
-                if outcome.active:
-                    self.faults += 1
-                    parsed["chaos"] = outcome.summary()
-
-                # drop: legacy respond.drop or a chaos drop -> no reply (timeout)
-                if action.get("drop") or outcome.drop:
-                    self.by_rc["(drop)"] = self.by_rc.get("(drop)", 0) + 1
+                if self.concurrent:
+                    task = asyncio.create_task(self._answer(parsed, body, writer, lock))
+                    tasks.add(task)
+                    task.add_done_callback(tasks.discard)
                     continue
-
-                # metric: count the reply by its response code
-                rc = self._response_code(action)
-                self.by_rc[rc] = self.by_rc.get(rc, 0) + 1
-
-                # latency: legacy delay_ms plus any chaos latency/jitter
-                delay = action.get("delay_ms", 0) + outcome.latency_ms
-                if delay:
-                    await asyncio.sleep(delay / 1000)
-
-                resp = self._encode(parsed, action)
-                frame = self._frame(resp)
-
-                if outcome.malformed:
-                    frame = self.chaos.corrupt(
-                        frame,
-                        outcome.malformed,
-                        prefix_bytes=self.prefix_bytes,
-                        byte_order=self.byte_order,
-                        length_encoding=self.length_encoding,
-                        mti_encoding=self.mti_encoding,
-                        header_bytes=len(self.frame_spec.fixed_out),
-                        frame_spec=self.frame_spec,
-                    )
-
-                if outcome.partial:
-                    # send only part of the frame, then hang up mid-message so
-                    # the client sees a truncated / partial read.
-                    n = self.chaos.partial_len(frame, outcome.partial_bytes)
-                    writer.write(frame[:n])
-                    await writer.drain()
+                if not await self._answer(parsed, body, writer, lock):
                     break
-
-                writer.write(frame)
-                await writer.drain()
         except (asyncio.IncompleteReadError, ConnectionResetError):
             pass
         except Exception as exc:  # noqa: BLE001
             log.warning("Responder connection error: %s", exc)
         finally:
+            for task in list(tasks):
+                task.cancel()
             self._conns.discard(writer)
             self._conn_meta.pop(writer, None)
             try:
                 writer.close()
             except Exception as exc:  # noqa: BLE001 — best-effort teardown
                 log.debug("responder: error closing client socket: %s", exc)
+
+    async def _answer(
+        self, parsed: dict, body: bytes, writer: asyncio.StreamWriter, lock: asyncio.Lock
+    ) -> bool:
+        """Work out and send the reply to one request. False when the
+        connection is to be closed (a chaos hang-up mid-message)."""
+        try:
+            return await self._answer_one(parsed, body, writer, lock)
+        except (ConnectionResetError, BrokenPipeError):
+            return False
+        except Exception as exc:
+            if not self.concurrent:
+                raise
+            log.warning("Responder connection error: %s", exc)
+            writer.close()
+            return False
+
+    async def _answer_one(
+        self, parsed: dict, body: bytes, writer: asyncio.StreamWriter, lock: asyncio.Lock
+    ) -> bool:
+        # Dialect validation (iso8583 only). In ``reject`` mode a
+        # non-conformant request is answered with a format-error reply
+        # instead of running the rules; in ``warn`` mode the violations
+        # are recorded on the message and normal resolution continues.
+        violations = self._validate(parsed)
+        if violations:
+            self.invalid += 1
+            parsed["validation"] = violations
+        refusal = await self._check_link_mac(parsed, body) if self.link_mac else None
+        if refusal is not None:
+            action = refusal
+        elif violations and (self.validate_mode == "reject" or parsed.get("mac_reject")):
+            action = self._format_error_action(parsed)
+        else:
+            action = await self._resolve_async(parsed)
+
+        # roll chaos: merge global block with this rule's override
+        merged = {**self.global_chaos, **(action.get("chaos") or {})}
+        outcome = self.chaos.plan(merged)
+        if outcome.active:
+            self.faults += 1
+            parsed["chaos"] = outcome.summary()
+
+        # drop: legacy respond.drop or a chaos drop -> no reply (timeout)
+        if action.get("drop") or outcome.drop:
+            self.by_rc["(drop)"] = self.by_rc.get("(drop)", 0) + 1
+            return True
+
+        # metric: count the reply by its response code
+        rc = self._response_code(action)
+        self.by_rc[rc] = self.by_rc.get(rc, 0) + 1
+
+        # latency: legacy delay_ms plus any chaos latency/jitter
+        delay = action.get("delay_ms", 0) + outcome.latency_ms
+        if delay:
+            await asyncio.sleep(delay / 1000)
+
+        if self.link_mac is not None:
+            mti, values = self._reply_values(parsed, action)
+            try:
+                resp = await self.link_mac.sign(mti, values)
+            except Exception as exc:  # noqa: BLE001 — an answer that can't be signed isn't sent
+                log.warning(
+                    "answer to %s not sent: it couldn't be signed: %s", parsed.get("mti"), exc
+                )
+                self.by_rc["(unsigned)"] = self.by_rc.get("(unsigned)", 0) + 1
+                return True
+            if action.get("mis_sign"):
+                resp = _corrupt_mac(resp, self.link_mac, values)
+        else:
+            resp = self._encode(parsed, action)
+        frame = self._frame(resp)
+
+        if outcome.malformed:
+            frame = self.chaos.corrupt(
+                frame,
+                outcome.malformed,
+                prefix_bytes=self.prefix_bytes,
+                byte_order=self.byte_order,
+                length_encoding=self.length_encoding,
+                mti_encoding=self.mti_encoding,
+                header_bytes=len(self.frame_spec.fixed_out),
+                frame_spec=self.frame_spec,
+            )
+
+        async with lock:
+            if outcome.partial:
+                # send only part of the frame, then hang up mid-message so
+                # the client sees a truncated / partial read.
+                n = self.chaos.partial_len(frame, outcome.partial_bytes)
+                writer.write(frame[:n])
+                await writer.drain()
+                if self.concurrent:
+                    writer.close()
+                return False
+
+            writer.write(frame)
+            await writer.drain()
+        return True
+
+    # -- exchanged MAC keys (see link_keys) ---------------------------------
+
+    #: What a refusal carries back from the request it refuses.
+    REFUSAL_ECHO = ["2", "3", "4", "7", "11", "12", "13", "32", "37", "41", "42", "49", "70"]
+
+    async def _check_link_mac(self, parsed: dict, body: bytes) -> dict | None:
+        """Check the request's MAC and take in a key change. Returns the
+        refusal to send instead of running the flow, or None to go on.
+
+        A request whose MAC doesn't hold is never acted on: it is answered with
+        63, security violation, as a switch tells the other side its signature
+        failed. A key change is answered 00 once its key is in use (the
+        acceptance is signed under the new key), or with the code that refused
+        it, and the key in use stays. A key change may come unsigned."""
+        mti = str(parsed.get("mti", ""))
+        if not _is_request(mti):
+            return None
+        key_change = self.link_mac.is_key_change(parsed)
+        mac_field = self.link_mac.mac_field(parsed.get("de_list") or [])
+        signed = bool((parsed.get("de") or {}).get(mac_field))
+        # A key change may come unsigned whatever key is in use: the other side
+        # may have retired its keys and be starting again.
+        why = None if key_change and not signed else await self.link_mac.verify(body, parsed)
+        if why is not None:
+            parsed.setdefault("validation", []).append(why)
+            parsed["mac"] = {"ok": False, "error": why}
+            if self.link_mac.spec["on_failure"] == "reject":
+                log.warning("refused message type %s: %s", mti, why)
+                return {"echo": self.REFUSAL_ECHO, "set": {"39": "63"}}
+        elif signed:
+            parsed["mac"] = {"ok": True, "error": None}
+        if key_change:
+            code = await self.link_mac.take_key_change(parsed)
+            if code != "00":
+                return {"echo": ["7", "11", "70"], "set": {"39": code}}
+        return None
 
     # -- framing (the same FrameSpec as TcpAdapter) -------------------------
 
@@ -421,6 +546,14 @@ class TcpResponder:
             #: dialect validation to flag DEs the format does not define.
             "de_list": parsed["de_list"],
         }
+        subs = {
+            k: {s: e.get("value") for s, e in v["subfields"].items()}
+            for k, v in parsed["fields"].items()
+            if isinstance(v.get("subfields"), dict)
+        }
+        if subs:
+            #: subfields of composite DEs (Postilion's 127): ``${request.sub.127.10}``
+            out["sub"] = subs
         if parsed.get("truncated"):
             out["decode_error"] = parsed.get("error")
         if "mac" in parsed:
@@ -444,7 +577,7 @@ class TcpResponder:
                 and "command" not in action
                 and "set" not in action
             ):
-                return f"{header}{raw[self.header_bytes:]}".encode(self.encoding)
+                return f"{header}{raw[self.header_bytes :]}".encode(self.encoding)
             command = action.get("command", parsed.get("command", ""))
             # ``error_code`` is the shaped-response key — accepted so a reply of
             # ``${<relay_id>.response}`` echoes an upstream answer directly.
@@ -454,6 +587,20 @@ class TcpResponder:
             data = action.get("data", parsed.get("data", ""))
             return f"{header}{command}{error}{data}".encode(self.encoding)
         # iso8583
+        mti, values = self._reply_values(parsed, action)
+        if self.mac_spec:
+            return iso8583.mac.pack_with_mac(
+                mti,
+                values,
+                self.fields,
+                self.wire_encoding,
+                self.mac_spec,
+                iso8583.mac_algorithm(self.mac_spec),
+            )
+        return iso8583.pack(mti, values, self.fields, self.wire_encoding)
+
+    def _reply_values(self, parsed: dict, action: dict) -> tuple[str, dict]:
+        """The reply's MTI and DE values: echoed, copied, set and generated."""
         req_de = parsed.get("de", {})
         values: dict[str, str] = {}
         for de in action.get("echo", []):
@@ -483,16 +630,11 @@ class TcpResponder:
                     values[str(de)] = gen_spec
         values.setdefault("39", "00")
         mti = action.get("mti") or _next_mti(parsed.get("mti", "0200"))
-        if self.mac_spec:
-            return iso8583.mac.pack_with_mac(
-                mti,
-                values,
-                self.fields,
-                self.wire_encoding,
-                self.mac_spec,
-                iso8583.mac_algorithm(self.mac_spec),
-            )
-        return iso8583.pack(mti, values, self.fields, self.wire_encoding)
+        # an answer never carries the request's MAC: it is signed on its own
+        if self.link_mac is not None:
+            values.pop("64", None)
+            values.pop("128", None)
+        return mti, values
 
     # -- rule resolution -----------------------------------------------------
 
