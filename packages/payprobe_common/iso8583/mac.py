@@ -125,7 +125,7 @@ def pack_with_mac(
     """
     key = str(spec["field"])
     values = {str(k): v for k, v in values.items()}
-    higher = [d for d in values if int(d) > spec["field"]]
+    higher = [d for d in values if int(d.partition(".")[0]) > spec["field"]]
     if higher:
         raise MacSpecError(
             f"mac.field {key} must be the last field on the wire; DE {', '.join(higher)} come after it"

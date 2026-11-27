@@ -42,7 +42,7 @@ from typing import Any
 EBCDIC = "cp037"
 
 #: Width (digits) of the length indicator per variable ``len_type``.
-LEN_PREFIX = {"llvar": 2, "lllvar": 3, "llllvar": 4, "lllllvar": 5}
+LEN_PREFIX = {"llvar": 2, "lllvar": 3, "llllvar": 4, "lllllvar": 5, "llllllvar": 6}
 
 AXES = ("bitmap", "numeric", "text", "binary", "length")
 AXIS_VALUES: dict[str, tuple[str, ...]] = {
@@ -73,7 +73,15 @@ BINARY_OPTS: dict[str, str] = {
 PROFILES: dict[str, dict[str, str]] = {"ascii": ASCII_OPTS, "binary": BINARY_OPTS}
 
 #: Per-field override keys accepted in ``spec["encoding"]``.
-FIELD_OVERRIDE_KEYS = ("numeric", "text", "binary", "length", "pad", "pad_nibble", "separator")
+FIELD_OVERRIDE_KEYS = (
+    "numeric",
+    "text",
+    "binary",
+    "length",
+    "pad",
+    "pad_nibble",
+    "separator",
+)
 
 
 class Iso8583DecodeError(ValueError):
@@ -252,12 +260,20 @@ def encode_bitmap(des: set[int], opts: dict) -> bytes:
     return _text(raw.hex().upper(), mode)
 
 
+def _binary_length_bytes(width: int) -> int:
+    """Bytes of a binary length indicator for ``width`` decimal digits: one for
+    LL, two up to LLLLL, three for LLLLLL."""
+    return 1 if width <= 2 else 2 if width <= 5 else 3
+
+
 def encode_length(count: int, width: int, fo: dict) -> bytes:
     mode = fo["length"]
+    if count >= 10**width:
+        raise ValueError(f"length {count} does not fit a {width}-digit length indicator")
     if mode == "bcd":
         return bcd_encode(str(count).zfill(width))
     if mode == "binary":
-        nbytes = 1 if width <= 2 else 2
+        nbytes = _binary_length_bytes(width)
         if count >= 1 << (8 * nbytes):
             raise ValueError(f"length {count} does not fit a {nbytes}-byte binary indicator")
         return count.to_bytes(nbytes, "big")
@@ -322,7 +338,7 @@ def decode_length(data: bytes, pos: int, width: int, fo: dict, what: str) -> tup
         nbytes = (width + 1) // 2
         digits = _take(data, pos, nbytes, what).hex()[-width:]
     elif mode == "binary":
-        nbytes = 1 if width <= 2 else 2
+        nbytes = _binary_length_bytes(width)
         return int.from_bytes(_take(data, pos, nbytes, what), "big"), pos + nbytes
     else:
         nbytes = width
@@ -361,6 +377,126 @@ def decode_value(data: bytes, pos: int, spec: dict, fo: dict, what: str) -> tupl
 
 
 # --------------------------------------------------------------------------- #
+# composite fields: a field with a bitmap and subfields of its own
+# --------------------------------------------------------------------------- #
+#
+# A field spec with ``subfields`` is a composite, the way Postilion carries its
+# private data in DE 127: the field's own length indicator, then a bitmap of
+# its own (8 bytes, 64 subfields, never extended), then each subfield present,
+# in order, encoded like a top-level DE under the same profile::
+#
+#     "127": {"name": "Private data", "len_type": "llllllvar", "length": 999999,
+#             "type": "b", "subfield_bitmap": "binary",
+#             "subfields": {"10": {"len_type": "fixed", "length": 3, "type": "n"}, …}}
+#
+# ``subfield_bitmap`` (``hex`` | ``binary`` | ``ebcdic``) defaults to the
+# profile's bitmap axis. The composite's length indicator counts the bytes of
+# its content (bitmap included).
+#
+# Its logical value is its content as uppercase hex, so a composite passes
+# through a flow, an echo or a relay unchanged, byte for byte. Unpacking also
+# reads each subfield into the entry's ``subfields`` ({"10": {"name", "value"}}).
+# Packing takes the hex content, or the subfields as a dict ({"10": "123"}), or
+# flattened keys ("127.10": "123") beside the other DEs.
+
+
+def _composite_opts(spec: dict, opts: dict) -> dict:
+    fo = field_options(spec, opts)
+    bitmap = spec.get("subfield_bitmap")
+    if bitmap is not None:
+        bitmap = str(bitmap).lower()
+        if bitmap not in AXIS_VALUES["bitmap"]:
+            raise ValueError(
+                f"subfield_bitmap cannot be {bitmap!r}; "
+                f"expected one of {', '.join(AXIS_VALUES['bitmap'])}"
+            )
+        fo = {**fo, "bitmap": bitmap}
+    return fo
+
+
+def _gather_subfields(values: dict, fields: dict[str, dict]) -> dict:
+    """``values`` with keys as strings, scalar values as text, and any flattened
+    ``"<de>.<sub>"`` keys folded into their composite's dict."""
+    out: dict[str, Any] = {}
+    nested: dict[str, dict] = {}
+    for k, v in values.items():
+        k = str(k)
+        de, dot, sub = k.partition(".")
+        if dot and (fields.get(de) or {}).get("subfields"):
+            nested.setdefault(de, {})[sub] = str(v)
+            continue
+        if isinstance(v, dict) and (fields.get(k) or {}).get("subfields"):
+            nested.setdefault(k, {}).update({str(a): str(b) for a, b in v.items()})
+            continue
+        out[k] = str(v)
+    for de, subs in nested.items():
+        if de in out:
+            raise ValueError(f"DE {de}: given both as a whole and by its subfields")
+        out[de] = subs
+    return out
+
+
+def encode_composite(value: Any, spec: dict, opts: dict) -> bytes:
+    """A composite's content: from its hex, or built from its subfields."""
+    if not isinstance(value, dict):
+        try:
+            return bytes.fromhex(str(value))
+        except ValueError:
+            raise ValueError(f"composite value {value!r} is not hex") from None
+    from .validate import pad_fixed
+
+    table = spec["subfields"]
+    fo = _composite_opts(spec, opts)
+    subs = {str(k): str(v) for k, v in value.items()}
+    present = sorted(int(k) for k in subs)
+    if any(n < 1 or n > 64 for n in present):
+        raise ValueError(f"subfields must be numbered 1 to 64, got {present}")
+    out = bytearray(encode_bitmap(set(present), fo))
+    for n in present:
+        key = str(n)
+        sub_spec = table.get(key)
+        if sub_spec is None:
+            raise KeyError(f"subfield {key} is not defined")
+        sfo = field_options(sub_spec, fo)
+        try:
+            body, count = encode_value(pad_fixed(subs[key], sub_spec), sub_spec, sfo)
+            if sub_spec.get("len_type", "fixed") != "fixed":
+                out += encode_length(count, LEN_PREFIX.get(sub_spec.get("len_type"), 3), sfo)
+        except ValueError as exc:
+            raise ValueError(f"subfield {key}: {exc}") from None
+        out += body
+    return bytes(out)
+
+
+def decode_composite(
+    data: bytes, pos: int, spec: dict, opts: dict, what: str
+) -> tuple[str, dict, int]:
+    """A composite at ``pos``: (content as hex, {sub: {name, value}}, new pos)."""
+    fo = _composite_opts(spec, opts)
+    lt = spec.get("len_type", "fixed")
+    if lt == "fixed":
+        count = int(spec.get("length", 0) or 0)
+    else:
+        count, pos = decode_length(data, pos, LEN_PREFIX.get(lt, 3), fo, what)
+    content = _take(data, pos, count, what)
+    table = spec["subfields"]
+    present, at, _ = decode_bitmap(content, 0, fo)
+    subfields: dict[str, dict] = {}
+    for n in sorted(present):
+        key = str(n)
+        sub_spec = table.get(key)
+        if sub_spec is None:
+            raise Iso8583DecodeError(f"{what}.{key}: subfield not in the field table")
+        value, at = decode_value(
+            content, at, sub_spec, field_options(sub_spec, fo), f"{what}.{key}"
+        )
+        subfields[key] = {"name": sub_spec.get("name", ""), "value": value}
+    if at != len(content):
+        raise Iso8583DecodeError(f"{what}: {len(content) - at} bytes left after its last subfield")
+    return content.hex().upper(), subfields, pos + count
+
+
+# --------------------------------------------------------------------------- #
 # messages
 # --------------------------------------------------------------------------- #
 
@@ -377,8 +513,11 @@ def pack(mti: str, values: dict, fields: dict[str, dict], encoding: Any = None) 
     from .validate import pad_fixed
 
     opts = resolve_encoding(encoding)
-    values = {str(k): str(v) for k, v in values.items()}
-    values = {k: pad_fixed(v, fields[k]) if k in fields else v for k, v in values.items()}
+    values = _gather_subfields(values, fields)
+    values = {
+        k: v if isinstance(v, dict) else pad_fixed(v, fields[k]) if k in fields else v
+        for k, v in values.items()
+    }
     des = sorted(int(d) for d in values)
     has_secondary = any(d > 64 for d in des)
     primary = {d for d in des if d <= 64}
@@ -396,7 +535,11 @@ def pack(mti: str, values: dict, fields: dict[str, dict], encoding: Any = None) 
         spec = fields[key]
         fo = field_options(spec, opts)
         try:
-            body, count = encode_value(values[key], spec, fo)
+            if spec.get("subfields"):
+                body = encode_composite(values[key], spec, opts)
+                count = len(body)
+            else:
+                body, count = encode_value(values[key], spec, fo)
             if spec.get("len_type", "fixed") != "fixed":
                 out += encode_length(count, LEN_PREFIX.get(spec.get("len_type"), 3), fo)
         except ValueError as exc:
@@ -445,8 +588,12 @@ def unpack(
             result["error"] = f"DE {de}: not in field table; decoding stopped"
             result["truncated"] = True
             break
+        subfields = None
         try:
-            value, pos = decode_value(data, pos, spec, field_options(spec, opts), f"DE {de}")
+            if spec.get("subfields"):
+                value, subfields, pos = decode_composite(data, pos, spec, opts, f"DE {de}")
+            else:
+                value, pos = decode_value(data, pos, spec, field_options(spec, opts), f"DE {de}")
         except (Iso8583DecodeError, ValueError) as exc:
             if strict:
                 if isinstance(exc, Iso8583DecodeError):
@@ -457,6 +604,8 @@ def unpack(
             result["truncated"] = True
             break
         parsed[key] = {"name": spec.get("name", ""), "value": value}
+        if subfields is not None:
+            parsed[key]["subfields"] = subfields
     result["trailing"] = data[pos:] or None
     return result
 
@@ -474,10 +623,12 @@ __all__ = [
     "bcd_decode",
     "bcd_encode",
     "decode_bitmap",
+    "decode_composite",
     "decode_length",
     "decode_mti",
     "decode_value",
     "encode_bitmap",
+    "encode_composite",
     "encode_length",
     "encode_mti",
     "encode_value",

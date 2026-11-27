@@ -7,7 +7,7 @@ ADR-0011 each of those carried its own hand-maintained copy and they had drifted
 
 Shape (the Message Format registry stores the same thing)::
 
-    {"<de>": {"name": str, "len_type": "fixed|llvar|lllvar|llllvar|lllllvar",
+    {"<de>": {"name": str, "len_type": "fixed|llvar|lllvar|llllvar|lllllvar|llllllvar",
               "length": int, "type": "n|a|an|ans|z|b",
               "encoding"?: {per-field override, see codec.field_options}}}
 

@@ -53,8 +53,8 @@ def iso_unpack(msg, FIELDS):
             ln = int(sp.get("length", 0))
             v = msg[pos : pos + ln]
             pos += ln
-        else:  # llvar(2)/lllvar(3)/llllvar(4)/lllllvar(5) length prefix
-            pw = {"llvar": 2, "lllvar": 3, "llllvar": 4, "lllllvar": 5}.get(lt, 3)
+        else:  # llvar(2)/lllvar(3)/llllvar(4)/lllllvar(5)/llllllvar(6)
+            pw = {"llvar": 2, "lllvar": 3, "llllvar": 4, "lllllvar": 5, "llllllvar": 6}.get(lt, 3)
             ln = int(msg[pos : pos + pw])
             pos += pw
             v = msg[pos : pos + ln]
@@ -79,8 +79,8 @@ def iso_pack(mti, values, FIELDS):
         lt = sp.get("len_type", "fixed")
         if lt == "fixed":
             out += v
-        else:  # llvar(2)/lllvar(3)/llllvar(4)/lllllvar(5) length prefix
-            pw = {"llvar": 2, "lllvar": 3, "llllvar": 4, "lllllvar": 5}.get(lt, 3)
+        else:  # llvar(2)/lllvar(3)/llllvar(4)/lllllvar(5)/llllllvar(6)
+            pw = {"llvar": 2, "lllvar": 3, "llllvar": 4, "lllllvar": 5, "llllllvar": 6}.get(lt, 3)
             out += str(len(v)).zfill(pw) + v
     return out
 

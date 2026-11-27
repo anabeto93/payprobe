@@ -16,7 +16,7 @@ Two entry points, both driven by the bound field table:
 
 from __future__ import annotations
 
-VARIABLE_LEN_TYPES = ("llvar", "lllvar", "llllvar", "lllllvar")
+VARIABLE_LEN_TYPES = ("llvar", "lllvar", "llllvar", "lllllvar", "llllllvar")
 
 #: ISO 8583 data-element classes and what they admit.
 _TEXT_CLASSES = ("ans", "anp", "p", "s")
